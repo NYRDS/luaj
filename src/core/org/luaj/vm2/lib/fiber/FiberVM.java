@@ -614,10 +614,39 @@ public class FiberVM {
 					}
 
 					case Lua.OP_TFORCALL: {
-						Varargs itv = stack[a].invoke(LuaValue.varargsOf(stack[a + 1], stack[a + 2]));
-						c = (i >> 14) & 0x1ff;
-						while (--c >= 0)
-							stack[a + 3 + c] = itv.arg(c + 1);
+						// R(A+3)..R(A+2+C) := R(A)(R(A+1), R(A+2))
+						LuaValue iter = stack[a];
+						int nres = (i >> 14) & 0x1ff;
+						Varargs callArgs = LuaValue.varargsOf(stack[a + 1], stack[a + 2]);
+						LuaValue callable = resolveCallable(iter);
+						if (callable instanceof LuaClosure) {
+							if (callable != iter)
+								callArgs = LuaValue.varargsOf(iter, callArgs);
+							// the iterator is Lua bytecode: push a fiber frame so a
+							// fiber.yield inside the iterator can suspend, exactly
+							// like OP_CALL. The results are fixed-arity: C values
+							// copied into R(A+3)..R(A+2+C) (finishCall copies
+							// returnCount-1 values, so request C+1).
+							frame.pc = pc + 1;
+							CallFrame callee = pushFrame((LuaClosure) callable, callArgs);
+							callee.returnBase = a + 3;
+							callee.returnOpen = false;
+							callee.returnCount = nres + 1;
+							frame = callee;
+							closure = frame.closure;
+							code = frame.code();
+							k = frame.k();
+							stack = frame.stack;
+							upvalues = closure.upValues;
+							openups = frame.openUpvalues;
+							pc = 0;
+							continue;
+						}
+						if (callable != iter)
+							callArgs = LuaValue.varargsOf(iter, callArgs);
+						Varargs itv = invokeJava(callable, callArgs);
+						while (--nres >= 0)
+							stack[a + 3 + nres] = itv.arg(nres + 1);
 						frame.v = LuaValue.NONE;
 						frame.vcount = 0;
 						break;

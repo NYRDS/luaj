@@ -352,4 +352,77 @@ public class FiberTest extends TestCase {
 			"local r2, x, y, z = fiber.resume(outer, 'resumed')\n" +
 			"assert(r2 and x == 'resumed' and y == 'inner' and z == 'inner-done', 'nested fiber broken')\n");
 	}
+
+	// ------------------------------------------------------------------
+	// regression: TFORCALL pushes a fiber frame, so yield inside the
+	// iterator's own closure can suspend (matches coroutine parity)
+	// ------------------------------------------------------------------
+
+	public void testYieldInsideIterator() {
+		runScript(
+			"local function iter(s, c)\n" +
+			"    fiber.yield('iter-called')\n" +
+			"    if c >= 3 then return nil end\n" +
+			"    return c + 1, 'v' .. (c + 1)\n" +
+			"end\n" +
+			"local f = fiber.create(function()\n" +
+			"    local r = {}\n" +
+			"    for i, v in iter, 0, 0 do\n" +
+			"        r[#r + 1] = i .. ':' .. v\n" +
+			"        fiber.yield('body')\n" +
+			"    end\n" +
+			"    return table.concat(r, ',')\n" +
+			"end)\n" +
+			"local r1, y1 = fiber.resume(f) assert(r1 and y1 == 'iter-called')\n" +
+			"local r2, y2 = fiber.resume(f) assert(r2 and y2 == 'body')\n" +
+			"local r3, y3 = fiber.resume(f) assert(r3 and y3 == 'iter-called')\n" +
+			"local r4, y4 = fiber.resume(f) assert(r4 and y4 == 'body')\n" +
+			"local r5, y5 = fiber.resume(f) assert(r5 and y5 == 'iter-called')\n" +
+			"local r6, y6 = fiber.resume(f) assert(r6 and y6 == 'body')\n" +
+			"local r7, y7 = fiber.resume(f) assert(r7 and y7 == 'iter-called')\n" +
+			"local r8, final = fiber.resume(f)\n" +
+			"assert(r8 and final == '1:v1,2:v2,3:v3', 'iterator yield broken: '..tostring(final))\n" +
+			"assert(fiber.status(f) == 'dead')\n");
+	}
+
+	public void testMultiResultIteratorWithYields() {
+		runScript(
+			"local function iter(s, c)\n" +
+			"    c = c + 1\n" +
+			"    if c > 2 then return nil end\n" +
+			"    fiber.yield('iter:'..c)\n" +
+			"    return c, c * 100, c * 1000\n" +
+			"end\n" +
+			"local f = fiber.create(function()\n" +
+			"    local acc = {}\n" +
+			"    for i, a, b in iter, 0, 0 do\n" +
+			"        fiber.yield('body:'..i)\n" +
+			"        acc[#acc+1] = a + b\n" +
+			"    end\n" +
+			"    return table.concat(acc, ',')\n" +
+			"end)\n" +
+			"local r, y = fiber.resume(f) assert(r and y == 'iter:1')\n" +
+			"local r2, y2 = fiber.resume(f) assert(r2 and y2 == 'body:1')\n" +
+			"local r3, y3 = fiber.resume(f) assert(r3 and y3 == 'iter:2')\n" +
+			"local r4, y4 = fiber.resume(f) assert(r4 and y4 == 'body:2')\n" +
+			"local r5, final = fiber.resume(f)\n" +
+			"assert(r5 and final == '1100,2200', 'multi-result iterator broken: '..tostring(final))\n");
+	}
+
+	public void testYieldInBodyWithBuiltinIterators() {
+		runScript(
+			"local f = fiber.create(function()\n" +
+			"    local acc = {}\n" +
+			"    for i, v in ipairs({'a','b','c'}) do\n" +
+			"        fiber.yield(v)\n" +
+			"        acc[#acc+1] = v\n" +
+			"    end\n" +
+			"    return table.concat(acc)\n" +
+			"end)\n" +
+			"local _, v1 = fiber.resume(f) assert(v1 == 'a')\n" +
+			"local _, v2 = fiber.resume(f) assert(v2 == 'b')\n" +
+			"local _, v3 = fiber.resume(f) assert(v3 == 'c')\n" +
+			"local ok, final = fiber.resume(f)\n" +
+			"assert(ok and final == 'abc')\n");
+	}
 }
