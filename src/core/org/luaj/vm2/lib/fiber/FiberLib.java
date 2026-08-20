@@ -24,6 +24,7 @@ package org.luaj.vm2.lib.fiber;
 import org.luaj.vm2.Globals;
 import org.luaj.vm2.Lua;
 import org.luaj.vm2.LuaClosure;
+import org.luaj.vm2.LuaError;
 import org.luaj.vm2.LuaTable;
 import org.luaj.vm2.LuaValue;
 import org.luaj.vm2.Varargs;
@@ -53,16 +54,19 @@ public class FiberLib extends TwoArgFunction {
 	/** Shared {@code fiber.yield} function instance, used as a fast-path marker. */
 	static final yield YIELD = new yield();
 
-	/** Marker exception used to unwind a {@code fiber.yield} out of Java code. */
-	public static class YieldSignal extends RuntimeException {
+	/**
+	 * Marker exception used to unwind a {@code fiber.yield} out of Java code.
+	 * <p>
+	 * Extends {@link org.luaj.vm2.LuaError} so that if a yield signal ever
+	 * escapes the fiber interpreter (for example a yield attempted inside a
+	 * Java callback such as a {@code table.sort} comparator or
+	 * {@code string.gsub} replacement, where the fiber has no way to suspend),
+	 * it surfaces to Lua as an ordinary error with a stable message rather than
+	 * leaking a Java class name.
+	 */
+	public static class YieldSignal extends LuaError {
 		private static final long serialVersionUID = 1L;
-		public YieldSignal() { super(); }
-	}
-
-	/** Marker object thrown when {@code fiber.yield} crosses a Java boundary. */
-	static final class YieldAcrossJavaSignal extends YieldSignal {
-		private static final long serialVersionUID = 1L;
-		public YieldAcrossJavaSignal() { super(); }
+		public YieldSignal() { super("cannot yield across Java function boundary"); }
 	}
 
 	private Globals globals;
@@ -150,9 +154,23 @@ public class FiberLib extends TwoArgFunction {
 			if (f == null)
 				throw new org.luaj.vm2.LuaError("cannot yield outside of a fiber");
 			f.yieldValues = args;
-			f.status = Fiber.Status.SUSPENDED;
+			// note: do NOT set status here. The fiber interpreter's OP_CALL
+			// fast-path sets SUSPENDED when it intercepts the yield; when this
+			// function is reached through the standard VM (e.g. yield inside a
+			// pcall, table.sort comparator, or string.gsub callback), the
+			// YieldSignal is either caught by pcall as an ordinary LuaError or
+			// propagates to FiberVM.run() which marks the fiber dead.
 			throw new YieldSignal();
 		}
+	}
+
+	/**
+	 * Throw a yield signal while executing inside Java code that cannot
+	 * suspend. Used by the fiber interpreter when a yield is detected at a
+	 * point where the fiber has no heap frame to suspend.
+	 */
+	static LuaError cannotYieldAcrossJava() {
+		return new LuaError("cannot yield across Java function boundary");
 	}
 
 	/** {@code fiber.status(f) -> string}. */

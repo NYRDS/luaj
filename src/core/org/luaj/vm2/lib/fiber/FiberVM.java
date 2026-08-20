@@ -31,6 +31,7 @@ import org.luaj.vm2.LuaValue;
 import org.luaj.vm2.UpValue;
 import org.luaj.vm2.Upvaldesc;
 import org.luaj.vm2.Varargs;
+import org.luaj.vm2.lib.LibFunction;
 
 /**
  * Non-recursive trampoline bytecode interpreter for {@link Fiber}s.
@@ -48,6 +49,10 @@ import org.luaj.vm2.Varargs;
  * </ul>
  * No {@code java.lang.Thread} is ever created: the whole run is one
  * {@code while} loop on the caller's Java thread.
+ * <p>
+ * The transient multret state ({@code top}, {@code v}, {@code vcount}) is kept
+ * in the {@link CallFrame} itself and always read from the frame so that
+ * per-instruction state can never go stale across the frame-switch points.
  */
 public class FiberVM {
 
@@ -89,9 +94,10 @@ public class FiberVM {
 		frame.pc = 0;
 		frame.top = 0;
 		frame.v = LuaValue.NONE;
-		frame.vcount = -1;
-		frame.voffset = 0;
+		frame.vcount = 0;
 		fiber.stack[fiber.stackTop++] = frame;
+		if (fiber.globals.debuglib != null)
+			fiber.globals.debuglib.onCall(closure, frame.varargs, stack);
 		return frame;
 	}
 
@@ -106,8 +112,7 @@ public class FiberVM {
 		frame.pc = 0;
 		frame.top = 0;
 		frame.v = LuaValue.NONE;
-		frame.vcount = -1;
-		frame.voffset = 0;
+		frame.vcount = 0;
 		return frame;
 	}
 
@@ -119,6 +124,29 @@ public class FiberVM {
 			for (int u = frame.openUpvalues.length; --u >= 0;)
 				if (frame.openUpvalues[u] != null)
 					frame.openUpvalues[u].close();
+		if (fiber.globals.debuglib != null)
+			fiber.globals.debuglib.onReturn();
+	}
+
+	// ------------------------------------------------------------------
+	// call resolution
+	// ------------------------------------------------------------------
+
+	/**
+	 * Resolve a callable value to the function to invoke, honoring the
+	 * {@code __call} metamethod exactly like {@code LuaValue.invoke}.
+	 *
+	 * @param func the value at the function register
+	 * @return the function to call
+	 * @throws LuaError if the value is not callable and has no {@code __call}
+	 */
+	private LuaValue resolveCallable(LuaValue func) {
+		if (func instanceof LuaFunction)
+			return func;
+		LuaValue mtf = func.metatag(LuaValue.CALL);
+		if (!mtf.isnil())
+			return mtf;
+		throw new LuaError("attempt to call a " + func.typename() + " value");
 	}
 
 	// ------------------------------------------------------------------
@@ -169,13 +197,11 @@ public class FiberVM {
 			if (nres > 0) {
 				copyResults(resumeValues, stack, a, nres - 1);
 				frame.v = LuaValue.NONE;
-				frame.vcount = -1;
-				frame.voffset = 0;
+				frame.vcount = 0;
 			} else {
 				frame.top = a + resumeValues.narg();
 				frame.v = resumeValues.dealias();
 				frame.vcount = resumeValues.narg();
-				frame.voffset = a;
 			}
 		} else if (resumeMode == 2) {
 			// resume after fiber.yield at an OP_TAILCALL: the tail call is the
@@ -206,13 +232,10 @@ public class FiberVM {
 				UpValue[] openups = frame.openUpvalues;
 				int i, a, b, c, pc = frame.pc;
 				LuaValue o;
-				Varargs v = frame.v;
-				int vcount = frame.vcount;
-				int voffset = frame.voffset;
 
 				for (;;) {
 					if (debugLib)
-						fiber.globals.debuglib.onInstruction(pc, v, frame.top);
+						fiber.globals.debuglib.onInstruction(pc, frame.v, frame.top);
 					i = code[pc];
 					a = (i >> 6) & 0xff;
 					switch (i & 0x3f) {
@@ -381,21 +404,27 @@ public class FiberVM {
 
 					case Lua.OP_CALL: {
 						LuaValue func = stack[a];
-						if (func instanceof LuaClosure) {
-							int nargs = i >>> 23;
-							Varargs callArgs;
-							if (nargs == 0) {
-								// use previous top
-								int base = a + 1;
-								int n = frame.top - vcount - voffset - base;
-								callArgs = n > 0 ? LuaValue.varargsOf(stack, base, n, vcount >= 0 ? v : LuaValue.NONE) : (vcount >= 0 ? v : LuaValue.NONE);
-							} else {
-								callArgs = LuaValue.varargsOf(stack, a + 1, nargs - 1);
-							}
+						int nargs = i >>> 23;
+						Varargs callArgs;
+						if (nargs == 0) {
+							// use previous top: registers [a+1, top-vcount) plus v
+							int base = a + 1;
+							int n = frame.top - frame.vcount - base;
+							callArgs = n > 0
+								? LuaValue.varargsOf(stack, base, n, frame.v)
+								: frame.v;
+						} else {
+							callArgs = LuaValue.varargsOf(stack, a + 1, nargs - 1);
+						}
+						LuaValue callable = resolveCallable(func);
+						if (callable instanceof LuaClosure) {
+							// the __call metamethod receives the callable object first
+							if (callable != func)
+								callArgs = LuaValue.varargsOf(func, callArgs);
 							// mark the call site for resume injection: the caller
 							// continues at the instruction after this CALL
 							frame.pc = pc + 1;
-							CallFrame callee = pushFrame((LuaClosure) func, callArgs);
+							CallFrame callee = pushFrame((LuaClosure) callable, callArgs);
 							// bind this call's return expectations into the CALLEE
 							callee.returnBase = a;
 							callee.returnOpen = ((i >> 14) & 0x1ff) == 0;
@@ -409,60 +438,40 @@ public class FiberVM {
 							upvalues = closure.upValues;
 							openups = frame.openUpvalues;
 							pc = 0;
-							v = LuaValue.NONE;
-							vcount = -1;
-							voffset = 0;
 							continue;
+						}
+						if (callable == FiberLib.YIELD) {
+							// fast-path fiber.yield: suspend without an exception
+							if (callable != func)
+								callArgs = LuaValue.varargsOf(func, callArgs);
+							fiber.yieldValues = callArgs;
+							fiber.status = Fiber.Status.SUSPENDED;
+							frame.yieldBase = a;
+							frame.yieldC = (i >> 14) & 0x1ff;
+							frame.yieldB = nargs;
+							fiber.yieldOpcode = Lua.OP_CALL;
+							frame.pc = pc + 1;
+							return;
+						}
+						if (callable != func)
+							callArgs = LuaValue.varargsOf(func, callArgs);
+						// A YieldSignal reaching this point is always a yield
+						// attempted from inside a nested Java callback (e.g. a
+						// table.sort comparator or string.gsub replacement),
+						// because a direct fiber.yield call is intercepted by
+						// the fast-path above. Such a yield cannot suspend the
+						// fiber, so let it propagate to run()'s handler which
+						// marks the fiber dead with a clean message.
+						Varargs r = invokeJava(callable, callArgs);
+						int nres = (i >> 14) & 0x1ff;
+						if (nres > 0) {
+							copyResults(r, stack, a, nres - 1);
+							frame.v = LuaValue.NONE;
+							frame.vcount = 0;
 						} else {
-							int nargs = i >>> 23;
-							Varargs callArgs;
-							if (nargs == 0) {
-								int base = a + 1;
-								int n = frame.top - vcount - voffset - base;
-								callArgs = n > 0 ? LuaValue.varargsOf(stack, base, n, vcount >= 0 ? v : LuaValue.NONE) : (vcount >= 0 ? v : LuaValue.NONE);
-							} else {
-								callArgs = LuaValue.varargsOf(stack, a + 1, nargs - 1);
-							}
-							if (func == FiberLib.YIELD) {
-								// fast-path fiber.yield: suspend without an exception
-								fiber.yieldValues = callArgs;
-								fiber.status = Fiber.Status.SUSPENDED;
-								frame.yieldBase = a;
-								frame.yieldC = (i >> 14) & 0x1ff;
-								frame.yieldB = nargs;
-								fiber.yieldOpcode = Lua.OP_CALL;
-								frame.pc = pc + 1;
-								return;
-							}
-							LuaFunction f = func.checkfunction();
-							Varargs r;
-							try {
-								// direct invocation skips the LuaValue.callmt() metatable
-								// lookup that would otherwise happen for every Java call
-								r = (f instanceof org.luaj.vm2.lib.LibFunction)
-									? ((org.luaj.vm2.lib.LibFunction) f).invoke(callArgs)
-									: f.invoke(callArgs);
-							} catch (FiberLib.YieldSignal ys) {
-								// fiber.yield was invoked: save state and return to host
-								frame.yieldBase = a;
-								frame.yieldC = (i >> 14) & 0x1ff;
-								frame.yieldB = nargs;
-								fiber.yieldOpcode = Lua.OP_CALL;
-								frame.pc = pc + 1;
-								return;
-							}
-							int nres = (i >> 14) & 0x1ff;
-							if (nres > 0) {
-								copyResults(r, stack, a, nres - 1);
-								frame.v = LuaValue.NONE;
-								frame.vcount = -1;
-								frame.voffset = 0;
-							} else {
-								frame.top = a + r.narg();
-								frame.v = r.dealias();
-								frame.vcount = r.narg();
-								frame.voffset = a;
-							}
+							frame.top = a + r.narg();
+							frame.v = r.dealias();
+							frame.vcount = r.narg();
 						}
 						break;
 					}
@@ -473,20 +482,27 @@ public class FiberVM {
 						Varargs callArgs;
 						if (nargs == 0) {
 							int base = a + 1;
-							int n = frame.top - vcount - voffset - base;
-							callArgs = n > 0 ? LuaValue.varargsOf(stack, base, n, vcount >= 0 ? v : LuaValue.NONE) : (vcount >= 0 ? v : LuaValue.NONE);
+							int n = frame.top - frame.vcount - base;
+							callArgs = n > 0
+								? LuaValue.varargsOf(stack, base, n, frame.v)
+								: frame.v;
 						} else {
 							callArgs = LuaValue.varargsOf(stack, a + 1, nargs - 1);
 						}
-						if (func instanceof LuaClosure) {
+						LuaValue callable = resolveCallable(func);
+						if (callable instanceof LuaClosure) {
+							if (callable != func)
+								callArgs = LuaValue.varargsOf(func, callArgs);
 							// reuse this frame's slot for the tail-called closure;
 							// the tail call propagates this frame's return expectations
-							CallFrame next = makeFrame((LuaClosure) func, callArgs);
+							CallFrame next = makeFrame((LuaClosure) callable, callArgs);
 							next.returnBase = frame.returnBase;
 							next.returnOpen = frame.returnOpen;
 							next.returnCount = frame.returnCount;
 							popFrame();
 							fiber.stack[fiber.stackTop++] = next;
+							if (debugLib)
+								fiber.globals.debuglib.onCall(next.closure, next.varargs, next.stack);
 							frame = next;
 							closure = frame.closure;
 							code = frame.code();
@@ -495,59 +511,45 @@ public class FiberVM {
 							upvalues = closure.upValues;
 							openups = frame.openUpvalues;
 							pc = 0;
-							v = LuaValue.NONE;
-							vcount = -1;
-							voffset = 0;
-							continue;
-						} else {
-							if (func == FiberLib.YIELD) {
-								// fast-path fiber.yield at a tail call
-								fiber.yieldValues = callArgs;
-								fiber.status = Fiber.Status.SUSPENDED;
-								frame.yieldBase = a;
-								frame.yieldC = (i >> 14) & 0x1ff;
-								frame.yieldB = nargs;
-								fiber.yieldOpcode = Lua.OP_TAILCALL;
-								frame.pc = pc + 1;
-								return;
-							}
-							Varargs r;
-							try {
-								LuaFunction f = func.checkfunction();
-								r = (f instanceof org.luaj.vm2.lib.LibFunction)
-									? ((org.luaj.vm2.lib.LibFunction) f).invoke(callArgs)
-									: f.invoke(callArgs);
-							} catch (FiberLib.YieldSignal ys) {
-								frame.yieldBase = a;
-								frame.yieldC = (i >> 14) & 0x1ff;
-								frame.yieldB = nargs;
-								fiber.yieldOpcode = Lua.OP_TAILCALL;
-								frame.pc = pc + 1;
-								return;
-							}
-							// the tail call replaces this frame: propagate results to caller
-							if (fiber.stackTop == 1) {
-								popFrame();
-								fiber.result = r;
-								fiber.status = Fiber.Status.DEAD;
-								return;
-							}
-							CallFrame parent = fiber.stack[fiber.stackTop - 2];
-							finishCall(r, frame, parent);
-							popFrame();
-							frame = parent;
-							closure = frame.closure;
-							code = frame.code();
-							k = frame.k();
-							stack = frame.stack;
-							upvalues = closure.upValues;
-							openups = frame.openUpvalues;
-							pc = frame.pc;
-							v = frame.v;
-							vcount = frame.vcount;
-							voffset = frame.voffset;
 							continue;
 						}
+						if (callable == FiberLib.YIELD) {
+							// fast-path fiber.yield at a tail call
+							if (callable != func)
+								callArgs = LuaValue.varargsOf(func, callArgs);
+							fiber.yieldValues = callArgs;
+							fiber.status = Fiber.Status.SUSPENDED;
+							frame.yieldBase = a;
+							frame.yieldC = (i >> 14) & 0x1ff;
+							frame.yieldB = nargs;
+							fiber.yieldOpcode = Lua.OP_TAILCALL;
+							frame.pc = pc + 1;
+							return;
+						}
+						if (callable != func)
+							callArgs = LuaValue.varargsOf(func, callArgs);
+						// same as OP_CALL: a YieldSignal here is a transitive
+						// yield from a Java callback; let it kill the fiber
+						Varargs r = invokeJava(callable, callArgs);
+						// the tail call replaces this frame: propagate results to caller
+						if (fiber.stackTop == 1) {
+							popFrame();
+							fiber.result = r;
+							fiber.status = Fiber.Status.DEAD;
+							return;
+						}
+						CallFrame parent = fiber.stack[fiber.stackTop - 2];
+						finishCall(r, frame, parent);
+						popFrame();
+						frame = parent;
+						closure = frame.closure;
+						code = frame.code();
+						k = frame.k();
+						stack = frame.stack;
+						upvalues = closure.upValues;
+						openups = frame.openUpvalues;
+						pc = frame.pc;
+						continue;
 					}
 
 					case Lua.OP_RETURN: {
@@ -555,8 +557,8 @@ public class FiberVM {
 						Varargs r;
 						switch (b) {
 						case 0:
-							// return up to top: registers [a, top) plus the pending varargs
-							r = returnUpToTop(frame, a, v, vcount, voffset);
+							// return up to top: registers [a, top-vcount) plus v
+							r = returnUpToTop(frame, a);
 							break;
 						case 1:
 							r = LuaValue.NONE;
@@ -585,9 +587,6 @@ public class FiberVM {
 						upvalues = closure.upValues;
 						openups = frame.openUpvalues;
 						pc = frame.pc;
-						v = frame.v;
-						vcount = frame.vcount;
-						voffset = frame.voffset;
 						continue;
 					}
 
@@ -620,8 +619,7 @@ public class FiberVM {
 						while (--c >= 0)
 							stack[a + 3 + c] = itv.arg(c + 1);
 						frame.v = LuaValue.NONE;
-						frame.vcount = -1;
-						frame.voffset = 0;
+						frame.vcount = 0;
 						break;
 					}
 
@@ -639,12 +637,12 @@ public class FiberVM {
 						o = stack[a];
 						if ((b = i >>> 23) == 0) {
 							b = frame.top - a - 1;
-							int m = b - (vcount >= 0 ? vcount : 0);
+							int m = b - frame.vcount;
 							int j = 1;
 							for (; j <= m; j++)
 								o.set(offset + j, stack[a + j]);
 							for (; j <= b; j++)
-								o.set(offset + j, v.arg(j - m));
+								o.set(offset + j, frame.v.arg(j - m));
 						} else {
 							o.presize(offset + b);
 							for (int j = 1; j <= b; j++)
@@ -673,7 +671,6 @@ public class FiberVM {
 							frame.top = a + (b = frame.varargs.narg());
 							frame.v = frame.varargs;
 							frame.vcount = frame.varargs.narg();
-							frame.voffset = a;
 						} else {
 							for (int j = 1; j < b; ++j)
 								stack[a + j - 1] = frame.varargs.arg(j);
@@ -695,21 +692,39 @@ public class FiberVM {
 			}
 		} catch (LuaError le) {
 			fiber.status = Fiber.Status.DEAD;
-			fiber.error = le.getMessageObject() != null ? le.getMessageObject() : LuaValue.valueOf(String.valueOf(le.getMessage()));
+			fiber.error = le.getMessageObject() != null
+				? le.getMessageObject()
+				: LuaValue.valueOf(le.getMessage() != null ? le.getMessage() : "vm error");
+			drainFrames();
 		} catch (Exception e) {
 			fiber.status = Fiber.Status.DEAD;
 			fiber.error = LuaValue.valueOf(e.getMessage() != null ? e.getMessage() : e.toString());
+			drainFrames();
 		}
 	}
 
+	/** Invoke a Java function from inside the fiber, preserving direct dispatch. */
+	private Varargs invokeJava(LuaValue callable, Varargs callArgs) {
+		LuaFunction f = callable.checkfunction();
+		if (f instanceof LibFunction)
+			return ((LibFunction) f).invoke(callArgs);
+		return f.invoke(callArgs);
+	}
+
+	/** Discard remaining frames after an error, notifying the debug library. */
+	private void drainFrames() {
+		while (fiber.stackTop > 0)
+			popFrame();
+	}
+
 	/** Implement {@code OP_RETURN} with {@code B == 0}: values from top down to a, plus pending varargs. */
-	private static Varargs returnUpToTop(CallFrame frame, int a, Varargs v, int vcount, int voffset) {
-		int nreg = frame.top - vcount - voffset - a;
-		if (vcount < 0)
+	private static Varargs returnUpToTop(CallFrame frame, int a) {
+		int nreg = frame.top - frame.vcount - a;
+		if (frame.vcount == 0)
 			return nreg <= 0 ? LuaValue.NONE : LuaValue.varargsOf(frame.stack, a, nreg);
 		if (nreg <= 0)
-			return v;
-		return LuaValue.varargsOf(frame.stack, a, nreg, v);
+			return frame.v;
+		return LuaValue.varargsOf(frame.stack, a, nreg, frame.v);
 	}
 
 	/** Copy results from a completed callee frame into the caller's registers. */
@@ -718,12 +733,10 @@ public class FiberVM {
 			parent.top = callee.returnBase + r.narg();
 			parent.v = r.dealias();
 			parent.vcount = r.narg();
-			parent.voffset = callee.returnBase;
 		} else {
 			copyResults(r, parent.stack, callee.returnBase, callee.returnCount - 1);
 			parent.v = LuaValue.NONE;
-			parent.vcount = -1;
-			parent.voffset = 0;
+			parent.vcount = 0;
 		}
 	}
 

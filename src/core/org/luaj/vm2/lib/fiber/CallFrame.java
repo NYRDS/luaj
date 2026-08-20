@@ -59,11 +59,14 @@ public class CallFrame {
 	/** Transient last-multret varargs from the reference interpreter. */
 	public Varargs v = LuaValue.NONE;
 
-	/** Number of values in {@link #v} that originate in this frame, or -1 if none. */
-	public int vcount = -1;
-
-	/** Register base of the pending multret values relative to {@link #top}. */
-	public int voffset = 0;
+	/**
+	 * Number of trailing values in {@link #v} that belong to this frame,
+	 * matching the reference interpreter's use of {@code top} as
+	 * {@code last_result+1}. When no multret value is pending this is 0 and
+	 * {@link #v} is ignored (the reference uses {@code NONE} whose {@code narg}
+	 * is 0, so the two are equivalent).
+	 */
+	public int vcount = 0;
 
 	/** First register in the caller where return values must be copied. */
 	public int returnBase;

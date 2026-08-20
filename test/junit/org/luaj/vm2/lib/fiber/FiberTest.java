@@ -214,4 +214,142 @@ public class FiberTest extends TestCase {
 			// expected
 		}
 	}
+
+	// ------------------------------------------------------------------
+	// regression: multret / vararg state must survive yields (review fixes)
+	// ------------------------------------------------------------------
+
+	public void testVarargEllipsisSurvivesYield() {
+		runScript(
+			"local f = fiber.create(function(...)\n" +
+			"    local a, b, c = ...\n" +
+			"    fiber.yield(1)\n" +
+			"    return a, b, c\n" +
+			"end)\n" +
+			"local ok = fiber.resume(f, 10, 20, 30)\n" +
+			"assert(ok)\n" +
+			"local ok2, x, y, z = fiber.resume(f)\n" +
+			"assert(ok2 and x == 10 and y == 20 and z == 30, 'vararg lost across yield')\n");
+	}
+
+	public void testMultretFromJavaCallSurvivesYield() {
+		runScript(
+			"local f = fiber.create(function()\n" +
+			"    local a, b = string.find('abc', 'b')\n" +
+			"    fiber.yield()\n" +
+			"    return a, b\n" +
+			"end)\n" +
+			"fiber.resume(f)\n" +
+			"local ok, a, b = fiber.resume(f)\n" +
+			"assert(ok and a == 2 and b == 2, 'multret from Java call corrupted: '..tostring(a)..','..tostring(b))\n");
+	}
+
+	public void testReturnEllipsisInNestedCall() {
+		runScript(
+			"local function id(...) return ... end\n" +
+			"local f = fiber.create(function()\n" +
+			"    local a, b, c = id(1, 2, 3)\n" +
+			"    fiber.yield()\n" +
+			"    return a, b, c\n" +
+			"end)\n" +
+			"fiber.resume(f)\n" +
+			"local ok, a, b, c = fiber.resume(f)\n" +
+			"assert(ok and a == 1 and b == 2 and c == 3, 'id(...) return ... corrupted')\n");
+	}
+
+	// ------------------------------------------------------------------
+	// regression: __call metamethod (review fixes)
+	// ------------------------------------------------------------------
+
+	public void testCallMetamethodOnTable() {
+		runScript(
+			"local t = setmetatable({}, { __call = function(self, x) return x * 3 end })\n" +
+			"local f = fiber.create(function()\n" +
+			"    local v = t(5)\n" +
+			"    fiber.yield()\n" +
+			"    return v\n" +
+			"end)\n" +
+			"fiber.resume(f)\n" +
+			"local ok, v = fiber.resume(f)\n" +
+			"assert(ok and v == 15, '__call metamethod broken: '..tostring(v))\n");
+	}
+
+	// ------------------------------------------------------------------
+	// regression: yield across Java boundaries (review fixes)
+	// ------------------------------------------------------------------
+
+	public void testYieldInsidePcallIsCaughtAsError() {
+		runScript(
+			"local f = fiber.create(function()\n" +
+			"    local ok, err = pcall(function() fiber.yield(1) end)\n" +
+			"    return ok == false and tostring(err):find('cannot yield across') ~= nil and 'done'\n" +
+			"end)\n" +
+			"local r1, v = fiber.resume(f)\n" +
+			"assert(r1 and v == 'done', 'pcall-yield must be caught, fiber continues')\n" +
+			"assert(fiber.status(f) == 'dead')\n");
+	}
+
+	public void testYieldInsideTableSortDiesCleanly() {
+		runScript(
+			"local f = fiber.create(function()\n" +
+			"    local t = {3, 1, 2}\n" +
+			"    table.sort(t, function(a, b) fiber.yield('sort') return a < b end)\n" +
+			"    return 'sorted'\n" +
+			"end)\n" +
+			"local ok, msg = fiber.resume(f)\n" +
+			"assert(ok == false, 'yield in sort must fail')\n" +
+			"assert(fiber.status(f) == 'dead', 'fiber must be dead')\n" +
+			"assert(tostring(msg):find('cannot yield across') ~= nil, 'clean message expected: '..tostring(msg))\n");
+	}
+
+	public void testYieldInsideStringGsubDiesCleanly() {
+		runScript(
+			"local f = fiber.create(function()\n" +
+			"    local s = string.gsub('hello', 'l', function() fiber.yield('gsub') return 'x' end)\n" +
+			"    return s\n" +
+			"end)\n" +
+			"local ok, msg = fiber.resume(f)\n" +
+			"assert(ok == false, 'yield in gsub must fail')\n" +
+			"assert(tostring(msg):find('cannot yield across') ~= nil, 'clean message expected: '..tostring(msg))\n");
+	}
+
+	// ------------------------------------------------------------------
+	// regression: generic for and nested fibers
+	// ------------------------------------------------------------------
+
+	public void testGenericForWithYieldInBody() {
+		runScript(
+			"local function gen()\n" +
+			"    local n = 0\n" +
+			"    return function() n = n + 1; if n <= 3 then return n, n * 10 end end, nil, nil\n" +
+			"end\n" +
+			"local f = fiber.create(function()\n" +
+			"    local sum = 0\n" +
+			"    for k, v in gen() do\n" +
+			"        sum = sum + k + v\n" +
+			"        fiber.yield()\n" +
+			"    end\n" +
+			"    return sum\n" +
+			"end)\n" +
+			"fiber.resume(f)\n" +
+			"fiber.resume(f)\n" +
+			"fiber.resume(f)\n" +
+			"local ok, sum = fiber.resume(f)\n" +
+			"assert(ok and sum == 66, 'generic for with yield broken: '..tostring(sum))\n");
+	}
+
+	public void testNestedFibers() {
+		runScript(
+			"local inner = fiber.create(function() fiber.yield('inner') return 'inner-done' end)\n" +
+			"local outer = fiber.create(function()\n" +
+			"    local a = fiber.yield('outer1')\n" +
+			"    local ok, b = fiber.resume(inner)\n" +
+			"    local ok2, c = fiber.resume(inner)\n" +
+			"    return a, b, c\n" +
+			"end)\n" +
+			"local r1, v1 = fiber.resume(outer)\n" +
+			"assert(r1 and v1 == 'outer1')\n" +
+			"local r2, x, y, z = fiber.resume(outer, 'resumed')\n" +
+			"assert(r2 and x == 'resumed' and y == 'inner' and z == 'inner-done', 'nested fiber broken')\n");
+	}
 }
