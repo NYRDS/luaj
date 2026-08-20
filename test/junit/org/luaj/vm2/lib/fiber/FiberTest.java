@@ -1,0 +1,217 @@
+/*******************************************************************************
+ * Copyright (c) 2026 NYRDS. All rights reserved.
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in
+ * all copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+ * THE SOFTWARE.
+ ******************************************************************************/
+package org.luaj.vm2.lib.fiber;
+
+import junit.framework.TestCase;
+
+import org.luaj.vm2.Globals;
+import org.luaj.vm2.LuaValue;
+import org.luaj.vm2.Varargs;
+import org.luaj.vm2.lib.jse.JsePlatform;
+
+/**
+ * Verification suite for the zero-thread {@code fiber} library.
+ * <p>
+ * Runs the five required scenario groups: basic yield/resume roundtrip,
+ * deep nested Lua call stacks with yield, generator/iterator semantics,
+ * a 100,000-fiber high-scale stress test that must create no OS threads and
+ * complete quickly, and negative/edge cases.
+ */
+public class FiberTest extends TestCase {
+
+	Globals globals;
+
+	@Override
+	protected void setUp() throws Exception {
+		super.setUp();
+		globals = JsePlatform.standardGlobals();
+		globals.load(new FiberLib());
+	}
+
+	private Varargs run(String script) {
+		return globals.load(script, "fibertest").invoke();
+	}
+
+	private void runScript(String script) {
+		run(script);
+	}
+
+	// ------------------------------------------------------------------
+	// Test 1: Basic yield & resume roundtrip
+	// ------------------------------------------------------------------
+
+	public void testBasicYieldResumeRoundtrip() {
+		runScript(
+			"local f = fiber.create(function(a, b)\n" +
+			"    local c = fiber.yield(a + b)\n" +
+			"    return c * 2\n" +
+			"end)\n" +
+			"local ok, sum = fiber.resume(f, 10, 20)\n" +
+			"assert(ok and sum == 30, 'Yield failed')\n" +
+			"assert(fiber.status(f) == 'suspended')\n" +
+			"\n" +
+			"local ok2, res = fiber.resume(f, 5)\n" +
+			"assert(ok2 and res == 10, 'Final resume failed')\n" +
+			"assert(fiber.status(f) == 'dead')\n");
+	}
+
+	// ------------------------------------------------------------------
+	// Test 2: Deep call stack yield (nested Lua calls)
+	// ------------------------------------------------------------------
+
+	public void testDeepCallStackYield() {
+		runScript(
+			"local function level(n)\n" +
+			"    if n == 0 then\n" +
+			"        local v = fiber.yield('at bottom')\n" +
+			"        return v * 2\n" +
+			"    end\n" +
+			"    return level(n - 1) + 1\n" +
+			"end\n" +
+			"local f = fiber.create(function()\n" +
+			"    return level(10)\n" +
+			"end)\n" +
+			"local ok, msg = fiber.resume(f)\n" +
+			"assert(ok and msg == 'at bottom', 'deep yield failed: ' .. tostring(msg))\n" +
+			"assert(fiber.status(f) == 'suspended')\n" +
+			"local ok2, res = fiber.resume(f, 100)\n" +
+			"assert(ok2 and res == 2 * 100 + 10, 'deep resume failed: ' .. tostring(res))\n" +
+			"assert(fiber.status(f) == 'dead')\n");
+	}
+
+	// ------------------------------------------------------------------
+	// Test 3: Generator / iterator (Fibonacci, 1000 steps)
+	// ------------------------------------------------------------------
+
+	public void testGeneratorFibonacci1000Steps() {
+		runScript(
+			"local function fib()\n" +
+			"    local a, b = 0, 1\n" +
+			"    while true do\n" +
+			"        fiber.yield(a)\n" +
+			"        a, b = b, a + b\n" +
+			"    end\n" +
+			"end\n" +
+			"local f = fiber.create(fib)\n" +
+			"local prev = 0\n" +
+			"local cur = 1\n" +
+			"for i = 1, 1000 do\n" +
+			"    local ok, v = fiber.resume(f)\n" +
+			"    assert(ok, 'generator failed')\n" +
+			"    assert(v == prev, 'fib mismatch at ' .. i)\n" +
+			"    prev, cur = cur, prev + cur\n" +
+			"end\n" +
+			"assert(fiber.status(f) == 'suspended')\n");
+	}
+
+	// ------------------------------------------------------------------
+	// Test 4: High-scale stress test (zero-thread proof)
+	// ------------------------------------------------------------------
+
+	public void testHighScaleStressZeroThreads() {
+		int before = Thread.activeCount();
+		Varargs r = run(
+			"local fibers = {}\n" +
+			"for i = 1, 100000 do\n" +
+			"    fibers[i] = fiber.create(function(x)\n" +
+			"        fiber.yield(x + 1)\n" +
+			"        return x * 2\n" +
+			"    end)\n" +
+			"end\n" +
+			"local total = 0\n" +
+			"for i = 1, 100000 do\n" +
+			"    local ok, v = fiber.resume(fibers[i], i)\n" +
+			"    assert(ok and v == i + 1, 'first resume failed at ' .. i)\n" +
+			"    local ok2, v2 = fiber.resume(fibers[i], i)\n" +
+			"    assert(ok2 and v2 == i * 2, 'second resume failed at ' .. i)\n" +
+			"    total = total + v2\n" +
+			"end\n" +
+			"return total\n");
+		int after = Thread.activeCount();
+		assertEquals("fiber creation must not spawn OS threads", before, after);
+		assertEquals("sum of 2*i for i=1..100000 = 10000100000",
+				10000100000L, r.arg1().tolong());
+	}
+
+	// ------------------------------------------------------------------
+	// Test 5: Negative / edge cases
+	// ------------------------------------------------------------------
+
+	public void testYieldOutsideFiberThrows() {
+		try {
+			run("fiber.yield(1)");
+			fail("yield outside fiber must throw");
+		} catch (org.luaj.vm2.LuaError e) {
+			assertTrue("unexpected message: " + e.getMessage(),
+				e.getMessage().contains("cannot yield outside of a fiber"));
+		}
+	}
+
+	public void testResumeDeadFiberReturnsFalse() {
+		runScript(
+			"local f = fiber.create(function() return 1 end)\n" +
+			"local ok = fiber.resume(f)\n" +
+			"assert(ok)\n" +
+			"local ok2, msg = fiber.resume(f)\n" +
+			"assert(ok2 == false, 'resume of dead fiber must be false')\n" +
+			"assert(msg == 'cannot resume dead fiber', 'wrong message: ' .. tostring(msg))\n");
+	}
+
+	public void testUnhandledErrorInFiber() {
+		runScript(
+			"local f = fiber.create(function()\n" +
+			"    error('boom')\n" +
+			"end)\n" +
+			"local ok, msg = fiber.resume(f)\n" +
+			"assert(ok == false, 'error must be reported')\n" +
+			"assert(tostring(msg):find('boom') ~= nil, 'wrong error message: ' .. tostring(msg))\n" +
+			"assert(fiber.status(f) == 'dead', 'fiber must be dead after error')\n");
+	}
+
+	// ------------------------------------------------------------------
+	// additional sanity: running() and create() type checking
+	// ------------------------------------------------------------------
+
+	public void testRunningIsNilOutside() {
+		runScript("assert(fiber.running() == nil, 'running must be nil outside a fiber')");
+	}
+
+	public void testRunningInsideFiber() {
+		runScript(
+			"local f = fiber.create(function()\n" +
+			"    local r = fiber.running()\n" +
+			"    assert(r ~= nil and r == f, 'running must return the fiber')\n" +
+			"    fiber.yield()\n" +
+			"end)\n" +
+			"fiber.resume(f)\n" +
+			"fiber.resume(f)\n");
+	}
+
+	public void testCreateRejectsNonClosure() {
+		try {
+			run("fiber.create(print)");
+			fail("create with non-closure must throw");
+		} catch (org.luaj.vm2.LuaError e) {
+			// expected
+		}
+	}
+}

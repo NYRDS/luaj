@@ -1,7 +1,7 @@
 bin/
 target/
 build/
-lib/
+/lib/
 jit/
 *.ser
 *.gz
@@ -13,3 +13,4 @@ jit/
 *.zip
 docs
 *.0
+.codegraph/

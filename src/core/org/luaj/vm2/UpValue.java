@@ -42,6 +42,11 @@ public final class UpValue {
 		this.index = index;
 	}
 
+	/** Get the index of this upvalue in its stack. */
+	public int index() {
+		return index;
+	}
+
 	public String toString() {
 		return index + "/" + array.length + " " + array[index];
 	}
