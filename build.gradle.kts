@@ -30,6 +30,8 @@ tasks.named<Jar>("jar") {
     exclude("org/luaj/vm2/server/**")
     exclude("org/luaj/vm2/ast/**")
     exclude("org/luaj/vm2/lib/jme/**")
+    // NYRDS: JseProcess is unused (os.execute stripped in JseOsLib) and
+    // drags java.lang.Process machinery TeaVM cannot link
     exclude("org/luaj/vm2/lib/jse/JseProcess*.class")
 
     // Include META-INF/services from src/jse

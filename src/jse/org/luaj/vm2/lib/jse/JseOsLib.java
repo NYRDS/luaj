@@ -92,19 +92,10 @@ public class JseOsLib extends org.luaj.vm2.lib.OsLib {
 	}
 
 	protected Varargs execute(String command) {
-		int exitValue;
-		try {
-			exitValue = new JseProcess(command, null, globals.STDOUT, globals.STDERR).waitFor();
-		} catch (IOException ioe) {
-			exitValue = EXEC_IOEXCEPTION;
-		} catch (InterruptedException e) {
-			exitValue = EXEC_INTERRUPTED;
-		} catch (Throwable t) {
-			exitValue = EXEC_ERROR;
-		}
-		if (exitValue == 0)
-			return varargsOf(TRUE, valueOf("exit"), ZERO);
-		return varargsOf(NIL, valueOf("signal"), valueOf(exitValue));
+		// NYRDS: os.execute is stripped - JseProcess is excluded from the
+		// distributed jar (unused by the game, unsupported on TeaVM), so
+		// report failure the same way a thrown-out process would.
+		return varargsOf(NIL, valueOf("signal"), valueOf(EXEC_ERROR));
 	}
 
 	protected void remove(String filename) throws IOException {
