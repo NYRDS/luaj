@@ -241,13 +241,16 @@ public class LuaDouble extends LuaNumber {
 			return ( bits >> 63 == 0 ) ? "0" : "-0";
 		}
 		*/
-		long l = (long) v;
-		if ( l == v )
-			return Long.toString(l);
+		// NaN/Infinity checks must come before the (long) cast: on TeaVM the
+		// cast compiles to Long_fromNumber which throws on non-finite doubles
+		// (JVM clamps, so desktop never noticed)
 		if ( Double.isNaN(v) )
 			return JSTR_NAN;
 		if ( Double.isInfinite(v) )
 			return (v<0? JSTR_NEGINF: JSTR_POSINF);
+		long l = (long) v;
+		if ( l == v )
+			return Long.toString(l);
 		return Float.toString((float)v);
 	}
 	
