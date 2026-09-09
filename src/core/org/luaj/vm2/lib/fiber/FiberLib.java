@@ -43,8 +43,18 @@ import org.luaj.vm2.lib.VarArgFunction;
  * trampoline.
  * <p>
  * Fibers support pure Lua bytecode only. Yielding across an opaque Java
- * function boundary (anything that is not a {@link LuaClosure}) fails
- * gracefully with {@code "cannot yield across Java function boundary"}.
+ * function boundary fails gracefully with
+ * {@code "cannot yield across Java function boundary"}, matching C Lua 5.1
+ * semantics. (LuaJ's thread-based {@code coroutine} is more permissive and
+ * can suspend across such boundaries because each coroutine owns an OS
+ * thread.) In particular:
+ * <ul>
+ *   <li>yield inside a Java callback such as a {@code table.sort} comparator
+ *       or {@code string.gsub} replacement terminates the fiber with the
+ *       error above;</li>
+ *   <li>yield inside {@code pcall} is caught by {@code pcall} as an ordinary
+ *       error and the fiber continues.</li>
+ * </ul>
  */
 public class FiberLib extends TwoArgFunction {
 
