@@ -255,32 +255,35 @@ public class StringLib extends TwoArgFunction {
 							arg++;
 							FormatDesc fdsc = new FormatDesc(args, fmt, i );
 							i += fdsc.length;
+							// %n$ positional specs (translated strings carry them);
+							// 0 = no explicit index, keep the sequential arg
+							final int useArg = fdsc.argNumber != 0 ? fdsc.argNumber + 1 : arg;
 							switch ( fdsc.conversion ) {
 							case 'c':
-								fdsc.format( result, (byte)args.checkint( arg ) );
+								fdsc.format( result, (byte)args.checkint( useArg ) );
 								break;
 							case 'i':
 							case 'd':
-								fdsc.format( result, args.checklong( arg ) );
+								fdsc.format( result, args.checklong( useArg ) );
 								break;
 							case 'o':
 							case 'u':
 							case 'x':
 							case 'X':
-								fdsc.format( result, args.checklong( arg ) );
+								fdsc.format( result, args.checklong( useArg ) );
 								break;
 							case 'e':
 							case 'E':
 							case 'f':
 							case 'g':
 							case 'G':
-								fdsc.format( result, args.checkdouble( arg ) );
+								fdsc.format( result, args.checkdouble( useArg ) );
 								break;
 							case 'q':
-								addquoted( result, args.checkstring( arg ) );
+								addquoted( result, args.checkstring( useArg ) );
 								break;
 							case 's': {
-								LuaString s = args.checkstring( arg );
+								LuaString s = args.checkstring( useArg );
 								if ( fdsc.precision == -1 && s.length() >= 100 ) {
 									result.append( s );
 								} else {
@@ -346,10 +349,26 @@ public class StringLib extends TwoArgFunction {
 		public final int length;
 		
 		public final String src;
+		public int argNumber = 0; // 1-based index from a %n$ spec, 0 = sequential
 		
 		public FormatDesc(Varargs args, LuaString strfrmt, final int start) {
 			int p = start, n = strfrmt.length();
 			int c = 0;
+
+			// POSIX-style %n$ positional spec: a digit run immediately followed
+			// by '$' before any flags. Digits NOT followed by '$' stay width as before.
+			if ( Character.isDigit( (char) strfrmt.luaByte( p ) ) ) {
+				int q = p;
+				int v = 0;
+				while ( q < n && Character.isDigit( (char) strfrmt.luaByte( q ) ) ) {
+					v = v * 10 + ( strfrmt.luaByte( q ) - '0' );
+					++q;
+				}
+				if ( q < n && strfrmt.luaByte( q ) == '$' ) {
+					argNumber = v;
+					p = q + 1;
+				}
+			}
 			
 			boolean moreFlags = true;
 			while ( moreFlags ) {
